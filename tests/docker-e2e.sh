@@ -4,7 +4,7 @@
 #
 #   bash tests/docker-e2e.sh debian:12 ubuntu:22.04 …
 #   SCENARIOS="ufw" bash tests/docker-e2e.sh debian:12      # только один сценарий
-#   сценарии: install (установка одной командой), e2e (полный цикл), ufw
+#   сценарии: install (установка), e2e (полный цикл), ufw, fallback (UDP → TCP)
 #
 # Нужны: docker, /dev/net/tun на хосте. Контейнер получает NET_ADMIN/NET_RAW.
 set -u
@@ -13,7 +13,7 @@ SRC="$(dirname "$HERE")"
 IMAGES=("$@")
 [ "${#IMAGES[@]}" -eq 0 ] && IMAGES=(debian:12 debian:11 debian:13 ubuntu:22.04 ubuntu:24.04)
 
-SCENARIOS="${SCENARIOS:-install e2e ufw}"
+SCENARIOS="${SCENARIOS:-install e2e ufw fallback}"
 
 rc=0
 for image in "${IMAGES[@]}"; do
@@ -22,6 +22,7 @@ for image in "${IMAGES[@]}"; do
             install) script="container-install.sh" ;;
             e2e)     script="container-e2e.sh" ;;
             ufw)     script="container-ufw.sh" ;;
+            fallback) script="container-fallback.sh" ;;
             *)   echo "неизвестный сценарий: $scenario" >&2; exit 2 ;;
         esac
         echo "########## $image :: $scenario ##########"

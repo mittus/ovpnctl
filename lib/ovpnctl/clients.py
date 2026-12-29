@@ -14,8 +14,7 @@ from .util import OvpnError, ensure_dir, read_file, warn, write_file
 
 PROFILE_HEADER = """client
 dev {dev}
-proto {proto}
-remote {endpoint} {port}
+{remotes}
 resolv-retry infinite
 nobind
 persist-key
@@ -48,11 +47,16 @@ def profile_text(name: str, cfg: dict) -> str:
     if not os.path.exists(key):
         raise OvpnError("no private key for client '%s' (profile cannot be rebuilt)." % name)
 
+    if cfg.get("tcp_fallback"):
+        tcp = cfgmod.tcp_settings(cfg)
+        remotes = ("remote %s %d udp\nremote %s %d tcp-client\nserver-poll-timeout 8" %
+                   (cfg["endpoint"], cfg["port"], tcp["endpoint"], tcp["port"]))
+    else:
+        proto = "tcp-client" if cfg["proto"] == "tcp" else cfg["proto"]
+        remotes = "proto %s\nremote %s %d" % (proto, cfg["endpoint"], cfg["port"])
     head = PROFILE_HEADER.format(
-        dev=cfg.get("dev", "tun"),
-        proto=cfg["proto"],
-        endpoint=cfg["endpoint"],
-        port=cfg["port"],
+        dev="tun" if cfgmod.NAMED else cfg.get("dev", "tun"),
+        remotes=remotes,
         auth="SHA256",
     )
     parts = [head, "\n"]
@@ -156,7 +160,7 @@ def delete(name: str, cfg: dict) -> None:
         db = pki.db_load()
     for path in (
         pki.cert_path(name), pki.key_path(name), pki.p("reqs", "%s.req" % name),
-        profile_path(name), os.path.join(srv.CCD_DIR, name),
+        profile_path(name), os.path.join(srv.CCD_DIR, name), os.path.join(srv.TCP_CCD, name),
     ):
         if os.path.exists(path):
             os.unlink(path)
@@ -258,6 +262,9 @@ def _ccd_lines(name: str) -> list:
 
 def _ccd_write(name: str, lines: list) -> str:
     """Пишет ccd клиента; файл без директив удаляется (OpenVPN читает его при подключении)."""
+    cfg = cfgmod.load(required=False)
+    if cfg.get("tcp_fallback"):
+        srv.sync_tcp_ccd(cfg, name, lines)
     path = _ccd_path(name)
     if not any(line.strip() and not line.lstrip().startswith("#") for line in lines):
         if os.path.exists(path):
@@ -315,8 +322,10 @@ def suspend(name: str, cfg: dict) -> bool:
         raise OvpnError("client '%s' not found." % name)
     if meta.get("revoked"):
         raise OvpnError("client '%s' is revoked." % name)
-    if not is_suspended(name):
-        _ccd_write(name, ["disable"] + _ccd_lines(name))
+    lines = _ccd_lines(name)
+    if not any(_directive(line) == "disable" for line in lines):
+        lines.insert(0, "disable")
+    _ccd_write(name, lines)
     meta["suspended"] = True
     meta["suspended_at"] = pki.now_iso()
     pki.db_save(db)

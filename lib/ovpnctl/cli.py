@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime
 import json
 import os
@@ -15,6 +16,7 @@ from . import provision
 from . import renew as renew_mod
 from . import server as srv
 from . import traffic
+from . import transport
 from . import update as update_mod
 from .system import (
     give_to_user,
@@ -86,9 +88,10 @@ def _session_name(client: dict) -> str:
 # Команды: клиенты
 # --------------------------------------------------------------------------- #
 def cmd_client_add(args) -> int:
-    cfg = cfgmod.load()
-    result = clients.add(args.name, cfg, days=args.days, static_ip=args.ip)
-    profile = export_profile(args.name, cfg)
+    with cfgmod.configuration_lock():
+        cfg = cfgmod.load()
+        result = clients.add(args.name, cfg, days=args.days, static_ip=args.ip)
+        profile = export_profile(args.name, cfg)
     ok("Client '%s' created (certificate valid until %s)." % (args.name, result["expires"][:10]))
     print("  Profile: %s" % hl(profile))
     if args.print_profile:
@@ -101,7 +104,8 @@ def export_profile(name: str, cfg: dict, output: str = None) -> str:
     """Кладёт .ovpn в личный каталог вызвавшего пользователя (~/ovpnctl) или по
     указанному пути и передаёт файл ему во владение — чтобы забрать без sudo."""
     if not output:
-        target = os.path.join(user_output_dir(), "%s.ovpn" % name)
+        filename = "%s-%s.ovpn" % (cfgmod.INSTANCE, name) if cfgmod.NAMED else "%s.ovpn" % name
+        target = os.path.join(user_output_dir(), filename)
     elif os.path.isdir(output):
         target = os.path.join(output, "%s.ovpn" % name)
     else:
@@ -147,6 +151,9 @@ def cmd_client_list(args) -> int:
 
 def cmd_client_show(args) -> int:
     cfg = cfgmod.load()
+    if getattr(args, "export", False):
+        print("Profile: %s" % export_profile(args.name, cfg))
+        return 0
     path = clients.profile_path(args.name)
     if not os.path.exists(path):
         clients.write_profile(args.name, cfg)
@@ -158,27 +165,28 @@ def cmd_client_show(args) -> int:
 
 
 def cmd_client_revoke(args) -> int:
-    cfg = cfgmod.load()
     if not args.yes and not ask_yes_no(
             "Revoke client '%s'? Access is cut off immediately." % args.name, False):
         return 1
-    clients.revoke(args.name, cfg)
+    with cfgmod.configuration_lock():
+        clients.revoke(args.name, cfgmod.load())
     ok("Client '%s' revoked, CRL updated, active session terminated." % args.name)
     return 0
 
 
 def cmd_client_delete(args) -> int:
-    cfg = cfgmod.load()
     if not args.yes and not ask_yes_no("Delete client '%s' completely?" % args.name, False):
         return 1
-    clients.delete(args.name, cfg)
+    with cfgmod.configuration_lock():
+        clients.delete(args.name, cfgmod.load())
     ok("Client '%s' deleted." % args.name)
     return 0
 
 
 def cmd_client_renew(args) -> int:
-    cfg = cfgmod.load()
-    result = clients.renew(args.name, cfg, days=args.days, new_key=args.new_key)
+    with cfgmod.configuration_lock():
+        cfg = cfgmod.load()
+        result = clients.renew(args.name, cfg, days=args.days, new_key=args.new_key)
     ok("Certificate '%s' renewed until %s. Updated profile: %s"
        % (args.name, result["expires"][:10], result["profile"]))
     warn("The client must re-import the .ovpn (the old one works until the previous expiry date).")
@@ -186,16 +194,18 @@ def cmd_client_renew(args) -> int:
 
 
 def cmd_client_suspend(args) -> int:
-    cfg = cfgmod.load()
-    killed = clients.suspend(args.name, cfg)
+    with cfgmod.configuration_lock():
+        cfg = cfgmod.load()
+        killed = clients.suspend(args.name, cfg)
     ok("Client '%s' suspended%s. Resume: ovpnctl client resume %s"
        % (args.name, ", active session terminated" if killed else "", args.name))
     return 0
 
 
 def cmd_client_resume(args) -> int:
-    cfg = cfgmod.load()
-    clients.resume(args.name, cfg)
+    with cfgmod.configuration_lock():
+        cfg = cfgmod.load()
+        clients.resume(args.name, cfg)
     ok("Client '%s' resumed — the same .ovpn profile works again." % args.name)
     return 0
 
@@ -208,8 +218,9 @@ def _warn_static_conflicts(cfg: dict) -> None:
 
 
 def cmd_client_ip(args) -> int:
-    cfg = cfgmod.load()
-    path = clients.set_static_ip(args.name, args.address, cfg)
+    with cfgmod.configuration_lock():
+        cfg = cfgmod.load()
+        path = clients.set_static_ip(args.name, args.address, cfg)
     ok("Client '%s' pinned to %s (%s). No restart needed — applies on the next connection."
        % (args.name, args.address, path))
     return 0
@@ -240,6 +251,8 @@ def cmd_status(args) -> int:
     print(bold("Server"))
     print("  OpenVPN:        %s" % _flag(summary["active"], "running", "STOPPED"))
     print("  Endpoint:       %s" % hl(summary["endpoint"]))
+    if summary.get("tcp_fallback"):
+        print("  TCP fallback:   %s" % summary["tcp_fallback"])
     print("  Subnet:         %s (interface %s)" % (hl(cfgmod.network_cidr(cfg)), hl(cfg["nic"])))
     print("  Client DNS:     %s" % hl(", ".join(cfg["dns"])))
     print("  Firewall:       %s" % firewall)
@@ -374,6 +387,13 @@ def _traffic_table(rows, numbered: bool = False) -> str:
 
 
 def cmd_server(args) -> int:
+    if args.action in ("config", "logs"):
+        return _server_action(args)
+    with cfgmod.configuration_lock():
+        return _server_action(args)
+
+
+def _server_action(args) -> int:
     cfg = cfgmod.load()
     action = args.action
     if action == "restart":
@@ -389,6 +409,8 @@ def cmd_server(args) -> int:
         srv.deploy_pki_to_server(cfg)
         srv.write_server_conf(cfg)
         srv.setup_networking(cfg)
+        if cfg.get("tcp_fallback"):
+            cfgmod.save(cfg)
         provision.write_units()
         systemctl("restart", cfgmod.FIREWALL_UNIT, check=False)
         srv.restart()
@@ -397,20 +419,27 @@ def cmd_server(args) -> int:
     elif action == "config":
         sys.stdout.write(open(cfgmod.server_conf_path()).read())
     elif action == "logs":
-        run(["journalctl", "-u", cfgmod.SERVICE, "-n", str(args.lines), "--no-pager"],
-            capture=False, check=False)
+        units = ["-u", cfgmod.SERVICE]
+        if cfg.get("tcp_fallback"):
+            units += ["-u", cfgmod.TCP_SERVICE]
+        run(["journalctl"] + units + ["-n", str(args.lines), "--no-pager"], capture=False, check=False)
     return 0
 
 
 def cmd_set(args) -> int:
+    with cfgmod.configuration_lock():
+        return _set(args)
+
+
+def _set(args) -> int:
     """Изменение ключевых параметров с пересборкой конфигурации."""
     cfg = cfgmod.load()
-    old_port, old_proto = cfg["port"], cfg["proto"]
+    old_cfg = copy.deepcopy(cfg)
     changed = []
     if args.endpoint:
         cfg["endpoint"] = args.endpoint
         changed.append("endpoint")
-    if args.port:
+    if args.port is not None:
         cfg["port"] = int(args.port)
         changed.append("port")
     if args.proto:
@@ -426,24 +455,46 @@ def cmd_set(args) -> int:
         raise OvpnError("no parameters given (see ovpnctl set --help).")
 
     srv.validate_cfg(cfg)
-    cfgmod.save(cfg)
-    if cfg.get("ufw_configured") and ("port" in changed or "proto" in changed):
-        for step in srv.setup_ufw(cfg, old_port=old_port, old_proto=old_proto):
+    srv.validate_listener(cfg, check_socket=(cfg["port"], cfg["proto"]) != (old_cfg["port"], old_cfg["proto"]))
+    was_active = service_active(cfgmod.SERVICE)
+    try:
+        updated = _apply_settings(cfg, old_cfg, start=True)
+    except OvpnError as exc:
+        try:
+            _apply_settings(old_cfg, cfg, start=was_active)
+        except OvpnError as rollback_error:
+            raise OvpnError("%s\nCould not restore the previous settings: %s" % (exc, rollback_error)) from exc
+        raise
+    ok("Changed: %s. Profiles regenerated: %d." % (", ".join(changed), len(updated)))
+    warn("Clients need to download the updated .ovpn (connection parameters changed).")
+    return 0
+
+
+def _apply_settings(cfg: dict, previous: dict, start: bool) -> list:
+    fields = ("port", "proto", "nic") if cfgmod.NAMED else ("port", "proto")
+    if previous.get("ufw_configured") and any(cfg[key] != previous[key] for key in fields):
+        for step in srv.setup_ufw(cfg, old_port=previous["port"], old_proto=previous["proto"],
+                                  old_nic=previous["nic"]):
             info("  ufw: %s" % step)
     srv.write_server_conf(cfg)
     srv.setup_networking(cfg)
     systemctl("restart", cfgmod.FIREWALL_UNIT, check=False)
-    srv.restart()
+    if start:
+        srv.restart()
     updated = clients.regenerate_all_profiles(cfg)
-    ok("Changed: %s. Profiles regenerated: %d." % (", ".join(changed), len(updated)))
-    warn("Clients need to download the updated .ovpn (connection parameters changed).")
-    return 0
+    cfgmod.save(cfg)
+    return updated
 
 
 # --------------------------------------------------------------------------- #
 # Команды: PKI
 # --------------------------------------------------------------------------- #
 def cmd_ufw(args) -> int:
+    with cfgmod.configuration_lock():
+        return _ufw(args)
+
+
+def _ufw(args) -> int:
     cfg = cfgmod.load()
     if args.remove:
         steps = srv.setup_ufw(cfg, remove=True)
@@ -451,6 +502,9 @@ def cmd_ufw(args) -> int:
     else:
         steps = srv.setup_ufw(cfg, install=args.install, with_ssh=args.ssh)
         ok("OpenVPN port opened in ufw: %d/%s." % (cfg["port"], cfg["proto"]))
+    if cfg.get("tcp_fallback") and srv.ufw_available():
+        steps.extend(srv.configure_fallback_ufw(cfg, remove=args.remove))
+        cfgmod.save(cfg)
     for step in steps:
         print("  • %s" % step)
     if srv.ufw_available():
@@ -484,8 +538,8 @@ def cmd_pki_check(args) -> int:
 
 
 def cmd_pki_renew(args) -> int:
-    cfg = cfgmod.load()
-    actions = renew_mod.run(cfg, force=args.force, quiet=args.quiet)
+    with cfgmod.configuration_lock():
+        actions = renew_mod.run(cfgmod.load(), force=args.force, quiet=args.quiet)
     if args.quiet:
         return 0
     done = []
@@ -535,14 +589,62 @@ def cmd_backup(args) -> int:
     cfgmod.load()
     archive = provision.backup(args.output)
     ok("Backup: %s" % archive)
-    print(dim("Restore: extract the archive into /etc/ovpnctl and run 'ovpnctl server rebuild'"))
+    print(dim("Restore: extract the archive into %s and run '%s server rebuild'"
+              % (cfgmod.ETC_DIR, cfgmod.COMMAND)))
     return 0
 
 
 def cmd_uninstall(args) -> int:
-    if not args.yes and not ask_yes_no("Remove the OpenVPN configuration and ovpnctl?", False):
+    if not args.yes and not ask_yes_no("Remove OpenVPN instance %s?" % cfgmod.INSTANCE, False):
         return 1
     provision.uninstall(keep_pki=args.keep_pki, purge_packages=args.purge)
+    return 0
+
+
+def cmd_transport(args) -> int:
+    if args.subcommand == "enable":
+        tcp, updated = transport.enable(port=args.port, endpoint=args.endpoint, subnet=args.subnet)
+        ok("TCP fallback enabled at %s:%d. Profiles regenerated: %d." %
+           (tcp["endpoint"], tcp["port"], len(updated)))
+        info("Re-import the updated client profile to use both transports.")
+    elif args.subcommand == "disable":
+        updated = transport.disable()
+        ok("TCP fallback disabled. Profiles regenerated: %d." % len(updated))
+    else:
+        cfg = cfgmod.load()
+        if cfg.get("tcp_fallback"):
+            tcp = cfgmod.tcp_settings(cfg)
+            state = "running" if service_active(cfgmod.TCP_SERVICE) else "stopped"
+            info("UDP %s:%d → TCP %s:%d (%s; subnet %s)" %
+                 (cfg["endpoint"], cfg["port"], tcp["endpoint"], tcp["port"],
+                  state, cfgmod.network_cidr(tcp)))
+        else:
+            info("TCP fallback is disabled.")
+    return 0
+
+
+def cmd_instance_list(args) -> int:
+    instances = cfgmod.instances()
+    if args.names:
+        for name in instances:
+            print(name)
+        return 0
+    rows = []
+    for name, cfg in instances.items():
+        _, instance = cfgmod.instance_paths(name)
+        endpoint = "%s:%s/%s" % (cfg["endpoint"], cfg["port"], cfg["proto"])
+        if cfg.get("tcp_fallback"):
+            tcp = cfgmod.tcp_settings(cfg)
+            endpoint += " → %s:%s/tcp" % (tcp["endpoint"], tcp["port"])
+        rows.append((name, endpoint,
+                     cfgmod.network_cidr(cfg),
+                     "running" if service_active("openvpn-server@%s.service" % instance) else "stopped"))
+    if args.json:
+        print(json.dumps([dict(zip(("name", "endpoint", "subnet", "state"), row)) for row in rows], indent=2))
+    elif rows:
+        print(table(rows, ("Instance", "Endpoint", "Subnet", "State")))
+    else:
+        info("No OpenVPN instances configured.")
     return 0
 
 
@@ -679,6 +781,7 @@ MENU_SECTIONS = [
         (14, "Backup"),
         (15, "Open VPN Port in ufw"),
         (16, "Update ovpnctl"),
+        (17, "UDP / TCP Fallback"),
     ],
 ]
 
@@ -916,11 +1019,14 @@ def _menu_client_card(cfg: dict, name: str) -> None:
         clear_screen()
         _client_card(cfg, name)
         print()
-        raw = _nav_input("p — print .ovpn, c — reset traffic, r — refresh, "
+        raw = _nav_input("p — print .ovpn, e — export, c — reset traffic, r — refresh, "
                          "Enter or 0 — back to the client list")
         if raw.lower() in PRINT_WORDS:
             print()
             cmd_client_show(_Args(name=name, path=False))
+            pause("Press Enter to continue")
+        elif raw.lower() in ("e", "у"):
+            cmd_client_show(_Args(name=name, export=True))
             pause("Press Enter to continue")
         elif raw.lower() in RESET_WORDS:
             _traffic_reset(name, False)
@@ -1028,6 +1134,25 @@ def _menu_ufw(cfg: dict) -> None:
     cmd_ufw(_Args(install=install_ufw, remove=False, ssh=with_ssh))
 
 
+def _menu_transport(cfg: dict) -> None:
+    cmd_transport(_Args(subcommand="status"))
+    if cfg.get("tcp_fallback"):
+        if not ask_yes_no("Disable TCP fallback?", False):
+            raise BackToMenu()
+        cmd_transport(_Args(subcommand="disable"))
+        return
+    if not ask_yes_no("Enable TCP fallback?", False):
+        raise BackToMenu()
+    port = ask_optional("TCP port", cfg["port"])
+    endpoint = ask_optional("TCP endpoint (Enter to inherit UDP endpoint)", None)
+    subnet = ask_optional("TCP subnet in CIDR notation (Enter for automatic)", None)
+    try:
+        port = int(port) if port is not None else None
+    except ValueError as exc:
+        raise OvpnError("TCP port must be an integer.") from exc
+    cmd_transport(_Args(subcommand="enable", port=port, endpoint=endpoint, subnet=subnet))
+
+
 def _menu_update(cfg: dict) -> None:
     result = update_mod.run()
     current, latest = result["current"], result["latest"]
@@ -1062,6 +1187,7 @@ MENU_ACTIONS = {
     "14": lambda cfg: cmd_backup(_Args(output=None)),
     "15": _menu_ufw,
     "16": _menu_update,
+    "17": _menu_transport,
 }
 
 
@@ -1071,16 +1197,30 @@ MENU_ACTIONS = {
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ovpnctl",
-        description="Install and manage an OpenVPN server (Debian 10/11/12/13, Ubuntu 20.04+).",
+        description="Install and manage OpenVPN instances (Debian 10/11/12/13, Ubuntu 20.04+).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Without arguments, the interactive menu opens.",
     )
     parser.add_argument("--version", action="version", version="ovpnctl %s" % __version__)
+    parser.add_argument("--instance", metavar="NAME", help="select an instance (first argument, default: server)")
     sub = parser.add_subparsers(dest="command")
+
+    instance_parser = sub.add_parser("instance", help="list managed instances")
+    instance_sub = instance_parser.add_subparsers(dest="subcommand")
+    instance_list = instance_sub.add_parser("list", help="list all configured instances")
+    list_output = instance_list.add_mutually_exclusive_group()
+    list_output.add_argument("--json", action="store_true")
+    list_output.add_argument("--names", action="store_true", help="print one instance name per line")
+    instance_list.set_defaults(func=cmd_instance_list)
 
     # setup
     setup_parser = sub.add_parser(
         "setup", help="initial server setup (called by the installer)")
+    setup_parser.add_argument("--endpoint", help="public hostname or IP (auto-detected if omitted)")
+    setup_parser.add_argument("--port", type=int, help="listener port (default: 1194)")
+    setup_parser.add_argument("--proto", choices=["udp", "tcp"], help="listener protocol (default: udp)")
+    setup_parser.add_argument("--subnet", help="IPv4 VPN subnet in CIDR notation (auto-selected if omitted)")
+    setup_parser.add_argument("--nic", help="external interface (auto-detected if omitted)")
     setup_parser.set_defaults(func=provision.setup)
 
     # client
@@ -1100,7 +1240,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     show_parser = client_sub.add_parser("show", help="print a client's .ovpn to the console")
     show_parser.add_argument("name", metavar="certname")
-    show_parser.add_argument("--path", action="store_true", help="show only the file path")
+    show_output = show_parser.add_mutually_exclusive_group()
+    show_output.add_argument("--path", action="store_true", help="show only the stored profile path")
+    show_output.add_argument("--export", action="store_true", help="save a fresh copy to ~/ovpnctl")
     show_parser.set_defaults(func=cmd_client_show)
 
     revoke_parser = client_sub.add_parser("revoke", help="revoke access (certificate goes to the CRL)")
@@ -1160,6 +1302,17 @@ def build_parser() -> argparse.ArgumentParser:
     server_parser.add_argument("action", choices=["start", "stop", "restart", "rebuild", "config", "logs"])
     server_parser.add_argument("-n", "--lines", type=int, default=50, help="log lines")
     server_parser.set_defaults(func=cmd_server)
+
+    transport_parser = sub.add_parser("transport", help="manage TCP fallback for the UDP instance")
+    transport_sub = transport_parser.add_subparsers(dest="subcommand")
+    enable_fallback = transport_sub.add_parser("enable", help="enable fallback and rebuild client profiles")
+    enable_fallback.add_argument("--port", type=int, help="TCP port (defaults to the UDP port)")
+    enable_fallback.add_argument("--endpoint", help="TCP endpoint (inherits the UDP endpoint by default)")
+    enable_fallback.add_argument("--subnet", help="TCP VPN subnet in CIDR notation (auto-selected by default)")
+    transport_sub.add_parser("disable", help="disable TCP fallback and rebuild client profiles")
+    transport_sub.add_parser("status", help="show current transport settings")
+    for action in transport_sub.choices.values():
+        action.set_defaults(func=cmd_transport)
 
     # set
     set_parser = sub.add_parser("set", help="change settings (endpoint/port/protocol/DNS/interface)")
@@ -1230,9 +1383,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.instance is not None:
+        parser.error("--instance must be the first argument")
 
     if not getattr(args, "func", None):
-        if args.command in ("client", "pki"):
+        if args.command in ("client", "pki", "instance", "transport"):
             parser.parse_args([args.command, "--help"])
             return 2
         args = argparse.Namespace(func=menu, command=None)

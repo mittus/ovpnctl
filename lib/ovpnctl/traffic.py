@@ -159,13 +159,13 @@ def collect(online=None, now: float = None) -> dict:
     # завершённые сессии: имя,rx,tx[,время подключения,длительность]
     for line in lines:
         parts = line.strip().split(",")
-        if len(parts) not in (3, 5) or not parts[0] or parts[0] == srv.UNDEF:
+        if len(parts) not in (3, 5, 6) or not parts[0] or parts[0] == srv.UNDEF:
             continue
         entry = _entry(data, parts[0])
         rx, tx = _number(parts[1]), _number(parts[2])
         start = ended = now             # старый формат без времени — относим к моменту сбора
-        if len(parts) == 5 and _number(parts[3]):
-            key = parts[3]
+        if len(parts) >= 5 and _number(parts[3]):
+            key = parts[3] + ":tcp" if parts[5:] == ["tcp"] else parts[3]
             start = _number(parts[3])
             entry["last"] = max(entry.get("last", 0), start)
             ended = min(start + _number(parts[4]), now)
@@ -181,15 +181,15 @@ def collect(online=None, now: float = None) -> dict:
         online = srv.online_clients()
     active = set()
     for client in online:
-        key = client.get("connected_since_t") or ""
+        key = srv.session_key(client)
         if not client["name"] or client["name"] == srv.UNDEF or not key:
             continue                    # имя не удалось восстановить — остаток придёт из журнала
         entry = _entry(data, client["name"])
         if key in entry["closed"]:
             continue                    # status-файл ещё не обновился после отключения
         active.add((client["name"], key))
-        entry["last"] = max(entry.get("last", 0), _number(key))
-        seen = entry["live"].get(key) or [0, 0, min(_number(key) or now, now)]
+        entry["last"] = max(entry.get("last", 0), _number(client["connected_since_t"]))
+        seen = entry["live"].get(key) or [0, 0, min(_number(client["connected_since_t"]) or now, now)]
         rx, tx = client.get("bytes_received", 0), client.get("bytes_sent", 0)
         _add(entry, seen[2], now, max(rx - seen[0], 0), max(tx - seen[1], 0), now)
         entry["live"][key] = [max(rx, seen[0]), max(tx, seen[1]), now]
@@ -223,7 +223,7 @@ def last_connected(entry: dict):
     """
     if entry.get("last"):
         return float(entry["last"]), True
-    starts = [_number(k) for k in list(entry.get("live", {})) + list(entry.get("closed", {}))]
+    starts = [_number(k.split(":", 1)[0]) for k in list(entry.get("live", {})) + list(entry.get("closed", {}))]
     starts = [k for k in starts if k]
     if starts:
         return float(max(starts)), True

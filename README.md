@@ -37,6 +37,7 @@ ovpnctl client add <name>                  # новый клиент + проф�
 ovpnctl client add <name> --days 365 --ip 10.8.0.5
 ovpnctl client list                        # клиенты: онлайн сверху, последнее подключение, трафик
 ovpnctl client show <name>                 # вывести .ovpn в консоль
+ovpnctl client show <name> --export        # выгрузить актуальный .ovpn в ~/ovpnctl
 ovpnctl client renew <name>                # продлить сертификат
 ovpnctl client revoke <name>               # отозвать (CRL + разрыв сессии)
 ovpnctl client delete <name>               # отозвать и удалить все файлы
@@ -49,6 +50,10 @@ ovpnctl traffic                            # трафик клиентов
 ovpnctl traffic <name>                     # трафик клиента подробно
 ovpnctl traffic [<name>] --reset [-y]      # сбросить статистику клиента (без имени — всех)
 ovpnctl server restart|stop|start|config|logs|rebuild
+ovpnctl instance list [--json]             # список настроенных экземпляров
+ovpnctl transport enable [--port PORT] [--endpoint HOST] [--subnet CIDR]
+ovpnctl transport status                  # адреса UDP и резервного TCP
+ovpnctl transport disable                 # отключить резервный TCP и обновить профили
 ovpnctl set --endpoint vpn.example.com --port 443 --proto tcp --dns 9.9.9.9
 ovpnctl ufw [--install] [--ssh] [--remove] # разрешить порт VPN в ufw
 ovpnctl pki check|info|renew [--force]
@@ -56,6 +61,79 @@ ovpnctl backup                             # архив PKI + профилей +
 ovpnctl update [--check]                   # обновить ovpnctl из GitHub без переустановки
 ovpnctl uninstall [--keep-pki] [--purge]
 ```
+
+---
+
+## Один клиентский профиль с UDP и TCP
+
+В интерактивном меню `sudo ovpnctl` выберите **17. UDP / TCP Fallback**.
+По умолчанию TCP использует внешний адрес и номер порта UDP-сервера,
+а для туннеля автоматически выбирается отдельная свободная IPv4-подсеть.
+Адрес, порт и подсеть TCP можно задать при включении. Для именованного UDP-экземпляра меню открывается через
+`sudo ovpnctl --instance NAME`.
+
+То же действие доступно через подкоманды:
+
+```bash
+sudo ovpnctl transport enable --port 1194
+sudo ovpnctl transport status
+sudo ovpnctl client show GL-MT5000 --export
+```
+
+При подключении OpenVPN сначала пробует UDP и переходит к TCP, если UDP-сервер
+не ответил за 8 секунд. Оба адреса записаны в одном `.ovpn` с одним клиентским
+сертификатом и ключом. Оба транспорта используют общие правила
+отзыва и приостановки доступа. Закреплённый адрес сохраняет своё смещение в
+отдельной TCP-подсети. Например, `10.8.0.3` на UDP может стать `10.9.0.3` на TCP.
+
+После включения ранее выпущенные профили обновляются в хранилище `ovpnctl`.
+Для GL.iNet заново выгрузите и импортируйте профиль. В меню выберите
+**2. Client List**, откройте нужного клиента и нажмите **e**. Для основного экземпляра
+профиль из примера появится в `~/ovpnctl/GL-MT5000.ovpn`. Новые клиенты
+сразу получают профиль с двумя адресами.
+Отключить резервный TCP можно в пункте 17 или командой `ovpnctl transport disable`.
+
+UDP и резервный TCP принадлежат одному экземпляру `ovpnctl`. Отдельные
+экземпляры с собственными клиентами описаны ниже.
+
+## Несколько экземпляров OpenVPN
+
+Существующий сервер называется `server`. Команды без `--instance` работают с ним,
+включая интерактивное меню. Дополнительный экземпляр можно поднять на том же IP
+и номере порта, если он использует другой протокол.
+
+Если `1194/tcp` свободен, его можно выделить отдельному экземпляру со своей базой клиентов:
+
+```bash
+sudo ovpnctl --instance vpn-tcp setup --proto tcp --port 1194 --subnet 10.9.0.0/24
+sudo ovpnctl instance list
+sudo ovpnctl --instance vpn-tcp client add GL-MT5000
+sudo ovpnctl --instance vpn-tcp status
+sudo ovpnctl --instance vpn-tcp server logs
+```
+
+Имя экземпляра содержит от 1 до 10 строчных латинских букв, цифр или дефисов и
+начинается с буквы или цифры. Если `--subnet` опущен, выбирается свободная IPv4-подсеть.
+Укажите `--endpoint vpn.example.com`, если клиентам нужен конкретный внешний адрес
+или имя.
+
+У каждого именованного экземпляра свой интерфейс, VPN-подсеть, PKI, профили,
+правила файрвола, журнал подключений и таймеры. Для TCP в примере импортируйте
+в GL.iNet новый профиль `vpn-tcp-GL-MT5000.ovpn` из каталога `~/ovpnctl`
+пользователя, выпустившего профиль. Хранилище TCP-профиля находится в
+`/etc/ovpnctl-instances/vpn-tcp/profiles/`.
+
+```bash
+sudo ovpnctl --instance vpn-tcp server stop
+sudo ovpnctl --instance vpn-tcp server start
+sudo ovpnctl --instance vpn-tcp server restart
+sudo ovpnctl --instance vpn-tcp backup
+sudo ovpnctl --instance vpn-tcp uninstall
+```
+
+`ovpnctl update` обновляет общий пакет и применяет изменения ко всем настроенным
+экземплярам. `ovpnctl --instance NAME uninstall` удаляет выбранный экземпляр.
+Для удаления пакета и всех его экземпляров служит `uninstall.sh`.
 
 ---
 
@@ -159,6 +237,11 @@ cat /var/log/ovpnctl/renew.log
 `ovpnctl-firewall.service`, `ovpnctl-renew.timer` + `ovpnctl-renew.service`,
 `ovpnctl-traffic.timer` + `ovpnctl-traffic.service`.
 
+Для именованных экземпляров состояние хранится в `/etc/ovpnctl-instances/NAME/`.
+При включённом резервном TCP у основного экземпляра появляется конфиг
+`/etc/openvpn/server/dual-server.conf` и служба `openvpn-server@dual-server.service`.
+UDP и TCP используют одну PKI. Команда `ovpnctl server logs` показывает журнал обоих транспортов.
+
 ---
 
 ## Технические решения
@@ -225,16 +308,18 @@ cat /var/log/ovpnctl/renew.log
 зависимостей нужен только `openssl`):
 
 ```bash
-python3 tests/selftest.py        # 52 проверки
+python3 tests/selftest.py
 ```
 
-End-to-end в контейнере — три сценария: установка «одной командой» (скрипт сам качает
-исходники), полный цикл (запуск демона, подключение реального клиента по `.ovpn`, экспорт,
-отзыв, ротация CA) и работа с ufw:
+Контейнерные сценарии проверяют установку (`install`), полный цикл работы с реальными
+клиентами (`e2e`), правила файрвола (`ufw`) и резервный TCP (`fallback`).
+Сценарий `fallback` включает режим через интерактивное меню, выгружает `.ovpn`,
+проверяет переход на TCP при блокировке UDP, отзыв сертификата и удаление правил
+резерва при его отключении.
 
 ```bash
-bash tests/docker-e2e.sh debian:12                      # все сценарии
-SCENARIOS="install" bash tests/docker-e2e.sh debian:12  # только один
+bash tests/docker-e2e.sh debian:12
+SCENARIOS=fallback bash tests/docker-e2e.sh debian:12 debian:13
 ```
 
 Сетевой тест в трёх контейнерах и двух сетях (клиент, сервер, «интернет» за сервером) —
@@ -245,12 +330,8 @@ SCENARIOS="install" bash tests/docker-e2e.sh debian:12  # только один
 bash tests/network-e2e.sh debian:12
 ```
 
-Прогонялось на **Debian 13 (OpenVPN 2.6.14 / OpenSSL 3.5.1 / Python 3.13)**,
-**Debian 12**, **Debian 11 (2.5.1 / 1.1.1n / 3.9)**, **Debian 10 (2.4.7 / 1.1.1n / 3.7.3)**
-и **Ubuntu 22.04 (2.5.11 / 3.0.2 / 3.10)**: 57 юнит-проверок, 48 проверок установки,
-62 — основного сценария, 23 — ufw-сценария и 11 — сетевого, все зелёные. В том числе
-проверяется главное обещание: после `pki renew --force` (ротация CA + перевыпуск
-серверного сертификата) профиль, выданный **до** ротации, продолжает подключаться.
+Резервный TCP проверен на Debian 12 и 13. Основной сценарий также проверяет, что
+профиль, выданный до ротации CA, продолжает подключаться после `pki renew --force`.
 
 `ovpnctl doctor` делает то же самое, но уже на живом сервере: службы, таймер, NAT,
 форвардинг, наличие файлов PKI и сроки.
@@ -268,7 +349,10 @@ bash tests/network-e2e.sh debian:12
 ## Удаление
 
 ```bash
-ovpnctl uninstall            # службы, правила, конфиги (с бэкапом в /root)
-ovpnctl uninstall --purge    # плюс удалить пакет openvpn
-bash uninstall.sh            # то же самое из исходников
+ovpnctl uninstall            # удалить основной экземпляр с бэкапом в /root
+ovpnctl --instance NAME uninstall  # удалить указанный экземпляр
+bash uninstall.sh            # удалить все экземпляры и менеджер ovpnctl
 ```
+
+`--purge` дополнительно удаляет системный пакет OpenVPN. Для команды
+`ovpnctl uninstall` этот флаг доступен при удалении последнего экземпляра.

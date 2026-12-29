@@ -280,11 +280,12 @@ def used_networks():
     return nets
 
 
-def pick_subnet():
+def pick_subnet(busy=None):
     """Свободная подсеть для VPN: не конфликтует с сетями хостинга/docker."""
     import ipaddress
 
-    busy = used_networks()
+    if busy is None:
+        busy = used_networks()
     for candidate in SUBNET_CANDIDATES:
         net = ipaddress.IPv4Network(candidate)
         if not any(net.overlaps(existing) for existing in busy):
@@ -298,7 +299,9 @@ def enable_ip_forward(ipv6: bool = False) -> None:
     conf = ["net.ipv4.ip_forward = 1"]
     if ipv6:
         conf.append("net.ipv6.conf.all.forwarding = 1")
-    write_file("/etc/sysctl.d/99-ovpnctl.conf", "\n".join(conf) + "\n", 0o644)
+    from .config import SYSCTL_PATH
+
+    write_file(SYSCTL_PATH, "\n".join(conf) + "\n", 0o644)
     run(["sysctl", "-q", "-w", "net.ipv4.ip_forward=1"], check=False)
     if ipv6:
         run(["sysctl", "-q", "-w", "net.ipv6.conf.all.forwarding=1"], check=False)

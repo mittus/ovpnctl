@@ -186,14 +186,15 @@ def run(cfg: dict, force: bool = False, quiet: bool = False) -> dict:
     # 5. Применяем изменения на сервере
     if actions["ca"] or actions["server"]:
         srv.deploy_pki_to_server(cfg)
-        srv.restart()
-        actions["restarted"] = True
-        log("Service %s restarted after PKI update" % cfgmod.SERVICE)
+        if not cfgmod.NAMED or service_active(cfgmod.SERVICE):
+            srv.restart()
+            actions["restarted"] = True
+            log("Service %s restarted after PKI update" % cfgmod.SERVICE)
     elif actions["crl"]:
         srv.reload_crl()
 
     # 6. Служба должна работать
-    if not service_active(cfgmod.SERVICE):
+    if not cfgmod.NAMED and not service_active(cfgmod.SERVICE):
         warn("Service %s is not active — trying to start it." % cfgmod.SERVICE)
         systemctl("restart", cfgmod.SERVICE, check=False)
         log("Service was inactive, restart performed")

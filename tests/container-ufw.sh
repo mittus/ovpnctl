@@ -99,6 +99,20 @@ ovpnctl ufw --remove >/var/log/ufw-remove.log 2>&1 && ok "ovpnctl ufw --remove" 
 chk "правило порта снято"     "! ufw show added | grep -E 'allow 443/tcp'"
 chk "SSH-правило не тронуто"  "ufw show added | grep -E 'allow 22/tcp'"
 
+echo; echo "=== правила отдельного TCP-экземпляра ==="
+ufw allow 1194/tcp >/dev/null
+nic=$(ip -4 route show default | awk 'NR == 1 {print $5}')
+ufw allow in on "$nic" to any port 1194 proto tcp comment "manual rule" >/dev/null
+ovpnctl --instance extra setup --proto tcp --port 1194 --subnet 10.9.0.0/24 \
+    --endpoint 127.0.0.1 >/var/log/ufw-extra.log 2>&1 \
+    && ok "экземпляр с существующим правилом установлен" || { bad "setup TCP"; tail -20 /var/log/ufw-extra.log; }
+chk "чужое правило не присвоено экземпляру" \
+    "ufw show added | grep -q 'manual rule' && ! grep -q '\"ufw_configured\": true' /etc/ovpnctl-instances/extra/config.json"
+chk "смена порта добавляет правило экземпляра" \
+    "ovpnctl --instance extra set --port 1195 && ufw show added | grep 1195 | grep -q 'ovpnctl extra'"
+chk "удаление экземпляра убирает его правило и сохраняет ручные" \
+    "ovpnctl --instance extra uninstall -y && ! ufw show added | grep -q 1195 && ufw show added | grep -q 'manual rule' && ufw show added | grep -q 'allow 1194/tcp'"
+
 echo; echo "============================================================"
 echo "ИТОГ: пройдено $PASS, провалено $FAIL, пропущено $SKIP"
 exit $([ "$FAIL" -eq 0 ] && echo 0 || echo 1)

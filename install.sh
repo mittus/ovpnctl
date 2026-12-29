@@ -325,18 +325,22 @@ run_setup() {
     # Повторный запуск на уже настроенном сервере = обновление кода без переустановки
     if [ -f "$ETC_DIR/config.json" ]; then
         ok "Existing configuration found ($ETC_DIR/config.json) — server was not recreated."
-        local output changed
-        if output="$("$BIN_PATH" update --finish 2>&1)"; then
-            changed="$(printf '%s\n' "$output" | sed -n 's/^\* //p' | paste -sd, - | sed 's/,/, /g')"
-            if [ -n "$changed" ]; then
-                ok "Server files updated: $changed — OpenVPN restarted."
+        local instances instance output changed
+        instances="$("$BIN_PATH" instance list --names)"
+        while IFS= read -r instance; do
+            [ -n "$instance" ] || continue
+            if output="$("$BIN_PATH" --instance "$instance" update --finish 2>&1)"; then
+                changed="$(printf '%s\n' "$output" | sed -n 's/^\* //p' | paste -sd, - | sed 's/,/, /g')"
+                if [ -n "$changed" ]; then
+                    ok "Server files updated ($instance): $changed — OpenVPN restarted."
+                else
+                    ok "Server configuration unchanged ($instance), connections were not interrupted."
+                fi
             else
-                ok "Server configuration unchanged, connections were not interrupted."
+                warn "Failed to apply configuration ($instance): $output"
+                warn "Retry with: ovpnctl --instance $instance update --finish"
             fi
-        else
-            warn "Failed to apply configuration: $output"
-            warn "Retry with: ovpnctl update --finish"
-        fi
+        done <<< "$instances"
         info "Menu open in another session? Exit it (0) and run 'ovpnctl' again —"
         info "an already running process still uses the old code."
         info "Future updates:        ovpnctl update"

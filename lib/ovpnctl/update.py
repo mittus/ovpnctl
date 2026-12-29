@@ -208,14 +208,15 @@ def run(repo: str = None, branch: str = None, local: str = None,
         shutil.rmtree(workdir, ignore_errors=True)
 
     # конфиги перегенерирует уже новая версия — по своим шаблонам
-    if cfgmod.config_exists():
-        done = _new_code("update", "--finish")
+    for name in cfgmod.instances():
+        selection = [] if name == "server" else ["--instance", name]
+        done = _new_code(*selection, "update", "--finish")
         if done.returncode != 0:
-            warn("Code updated, but configuration was not applied:\n%s" % done.stdout.strip())
-            warn("Retry: ovpnctl update --finish")
+            warn("Code updated, but configuration for %s was not applied:\n%s" % (name, done.stdout.strip()))
+            warn("Retry: ovpnctl %s" % " ".join(selection + ["update", "--finish"]))
         else:
-            result["changed"] = [line[2:] for line in done.stdout.splitlines()
-                                 if line.startswith("* ")]
+            result["changed"].extend((name + ": " if selection else "") + line[2:]
+                                     for line in done.stdout.splitlines() if line.startswith("* "))
     return result
 
 
@@ -225,11 +226,12 @@ def finish() -> list:
     from . import server as srv
     from .system import systemctl
 
-    cfg = cfgmod.load()
-    provision.write_units()
-    systemctl("enable", "--now", cfgmod.TRAFFIC_TIMER, check=False)
-    changed = srv.refresh_generated(cfg)
-    if cfg.get("version") != __version__:
-        cfg["version"] = __version__
-        cfgmod.save(cfg)
-    return changed
+    with cfgmod.configuration_lock():
+        cfg = cfgmod.load()
+        provision.write_units()
+        systemctl("enable", "--now", cfgmod.TRAFFIC_TIMER, check=False)
+        changed = srv.refresh_generated(cfg)
+        if cfg.get("version") != __version__:
+            cfg["version"] = __version__
+            cfgmod.save(cfg)
+        return changed

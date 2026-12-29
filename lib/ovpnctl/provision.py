@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import os
 import shutil
 import sys
@@ -17,11 +18,11 @@ from .system import (
     default_nic,
     is_private_ip,
     pick_subnet,
-    port_in_use,
     public_ip,
     run,
     service_active,
     systemctl,
+    used_networks,
     verify_dependencies,
 )
 from .util import (
@@ -60,7 +61,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/ovpnctl pki renew --quiet
+ExecStart=/usr/local/bin/{command} pki renew --quiet
 Nice=10
 """
 
@@ -72,7 +73,7 @@ OnBootSec=10min
 OnCalendar=daily
 RandomizedDelaySec=2h
 Persistent=true
-Unit=ovpnctl-renew.service
+Unit={unit}
 
 [Install]
 WantedBy=timers.target
@@ -83,7 +84,7 @@ Description=ovpnctl: OpenVPN client traffic accounting by day
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/ovpnctl traffic --collect
+ExecStart=/usr/local/bin/{command} traffic --collect
 Nice=10
 """
 
@@ -93,7 +94,7 @@ Description=ovpnctl: collect client traffic every 5 minutes
 [Timer]
 OnBootSec=2min
 OnUnitActiveSec=5min
-Unit=ovpnctl-traffic.service
+Unit={unit}
 
 [Install]
 WantedBy=timers.target
@@ -103,44 +104,45 @@ WantedBy=timers.target
 def write_units() -> None:
     write_file(os.path.join(UNIT_DIR, cfgmod.FIREWALL_UNIT),
                UNIT_FIREWALL.format(script=srv.FIREWALL_SCRIPT), 0o644)
-    write_file(os.path.join(UNIT_DIR, "ovpnctl-renew.service"), UNIT_RENEW, 0o644)
-    write_file(os.path.join(UNIT_DIR, cfgmod.RENEW_TIMER), UNIT_RENEW_TIMER, 0o644)
-    write_file(os.path.join(UNIT_DIR, "ovpnctl-traffic.service"), UNIT_TRAFFIC, 0o644)
-    write_file(os.path.join(UNIT_DIR, cfgmod.TRAFFIC_TIMER), UNIT_TRAFFIC_TIMER, 0o644)
+    write_file(os.path.join(UNIT_DIR, cfgmod.RENEW_UNIT), UNIT_RENEW.format(command=cfgmod.COMMAND), 0o644)
+    write_file(os.path.join(UNIT_DIR, cfgmod.RENEW_TIMER), UNIT_RENEW_TIMER.format(unit=cfgmod.RENEW_UNIT), 0o644)
+    write_file(os.path.join(UNIT_DIR, cfgmod.TRAFFIC_UNIT), UNIT_TRAFFIC.format(command=cfgmod.COMMAND), 0o644)
+    write_file(os.path.join(UNIT_DIR, cfgmod.TRAFFIC_TIMER), UNIT_TRAFFIC_TIMER.format(unit=cfgmod.TRAFFIC_UNIT), 0o644)
     daemon_reload()
 
 
 # --------------------------------------------------------------------------- #
 # Параметры сервера
 # --------------------------------------------------------------------------- #
-def resolve_settings(cfg: dict) -> dict:
-    """Все параметры сервера выбираются автоматически по разумным умолчаниям.
-
-    Наружу вынесено только то, что нельзя угадать: имя первого клиента. Всё
-    остальное меняется после установки командой 'ovpnctl set' — тогда конфиг и
-    профили пересобираются согласованно.
-    """
-    cfg["endpoint"] = public_ip()
+def resolve_settings(cfg: dict, args) -> dict:
+    cfg["endpoint"] = args.endpoint or public_ip()
     if not cfg["endpoint"]:
-        raise OvpnError(
-            "could not detect the server address. Check the network and set it "
-            "after installation: ovpnctl set --endpoint <domain or IP>")
+        raise OvpnError("could not detect the server address — specify setup --endpoint.")
     if is_private_ip(cfg["endpoint"]):
-        warn("Detected private address %s (server behind NAT). If clients connect "
-             "from outside, set the public address: ovpnctl set --endpoint <domain or IP>"
-             % cfg["endpoint"])
+        warn("Detected private address %s; use a public endpoint for external clients." % cfg["endpoint"])
 
-    cfg["nic"] = default_nic()
+    cfg["nic"] = args.nic or default_nic()
+    if args.port is not None:
+        cfg["port"] = args.port
+    if args.proto:
+        cfg["proto"] = args.proto
 
-    net = pick_subnet()
-    cfg["subnet"] = str(net.network_address)
-    cfg["netmask"] = str(net.netmask)
-
-    if port_in_use(cfg["port"], cfg["proto"]):
-        warn("Port %d/%s is already in use by another process — change it after installation: "
-             "ovpnctl set --port <port>" % (cfg["port"], cfg["proto"]))
-
-    return srv.validate_cfg(cfg)
+    others = cfgmod.instances()
+    busy = used_networks() + [ipaddress.IPv4Network(cfgmod.network_cidr(other))
+                              for _, other in cfgmod.listeners(others)]
+    if args.subnet:
+        try:
+            net = ipaddress.IPv4Network(args.subnet)
+        except ValueError as exc:
+            raise OvpnError("invalid IPv4 subnet: %s" % exc) from exc
+    else:
+        net = pick_subnet(busy)
+    if any(net.overlaps(existing) for existing in busy):
+        raise OvpnError("VPN subnet %s overlaps an existing network; choose setup --subnet." % net)
+    cfg["subnet"], cfg["netmask"] = str(net.network_address), str(net.netmask)
+    srv.validate_cfg(cfg)
+    srv.validate_listener(cfg, check_socket=True)
+    return cfg
 
 
 # --------------------------------------------------------------------------- #
@@ -150,12 +152,21 @@ def preexisting_openvpn() -> dict:
     """Следы ранее установленного вручную OpenVPN на этом сервере."""
     import glob
 
+    managed = {cfgmod.SERVICE}
+    managed_configs = {cfgmod.server_conf_path()}
+    for name, cfg in cfgmod.instances().items():
+        _, instance = cfgmod.instance_paths(name)
+        managed.add("openvpn-server@%s.service" % instance)
+        managed_configs.add(os.path.join(cfgmod.SERVER_BASE, instance + ".conf"))
+        if cfg.get("tcp_fallback"):
+            managed.add("openvpn-server@dual-%s.service" % instance)
+            managed_configs.add(os.path.join(cfgmod.SERVER_BASE, "dual-" + instance + ".conf"))
     configs = sorted(
-        set(glob.glob("/etc/openvpn/*.conf"))
-        | (set(glob.glob(os.path.join(cfgmod.SERVER_DIR, "*.conf")))
-           - {cfgmod.server_conf_path()})
+        set(glob.glob(cfgmod.ROOT + "/etc/openvpn/*.conf"))
+        | (set(glob.glob(os.path.join(cfgmod.SERVER_BASE, "*.conf"))) - managed_configs)
     )
-    return {"configs": configs, "units": running_openvpn_units(exclude=cfgmod.SERVICE)}
+    units = [unit for unit in running_openvpn_units() if unit not in managed]
+    return {"configs": configs, "units": units}
 
 
 def backup_openvpn_dir() -> str:
@@ -244,6 +255,11 @@ def handle_preexisting(cfg: dict) -> dict:
 
 def setup(args) -> None:
     require_root()
+    with cfgmod.configuration_lock():
+        _setup(args)
+
+
+def _setup(args) -> None:
     dist = check_supported()
     facts = verify_dependencies()
     ok("System: %s | OpenVPN %s | OpenSSL %s"
@@ -256,15 +272,35 @@ def setup(args) -> None:
             "  Reinstall:            ovpnctl uninstall -y  (saves an archive to /root), then install"
             % cfgmod.CONFIG_PATH)
 
+    if cfgmod.NAMED and any(os.path.lexists(path) for path in
+                           (cfgmod.server_conf_path(), cfgmod.SERVER_DIR, srv.DROPIN_DIR)):
+        raise OvpnError("OpenVPN files already exist for instance %s." % cfgmod.INSTANCE)
+
     cfg = cfgmod.load(required=False)
-    cfgmod.init_dirs()
-    cfg = handle_preexisting(cfg)
-    cfg = resolve_settings(cfg)
+    if not cfgmod.NAMED:
+        cfg = handle_preexisting(cfg)
+    cfg = resolve_settings(cfg, args)
     cfg["installed_at"] = pki.now_iso()
-
     cfgmod.init_dirs()
-    cfgmod.save(cfg)
+    _install_instance(cfg)
 
+    print()
+    print(bold("Installation complete."))
+    print("  Client profiles:    %s" % cfgmod.PROFILE_DIR)
+    print("  Change settings:    %s set --endpoint vpn.example.com --port 443 --dns 9.9.9.9" % cfgmod.COMMAND)
+    print("  Server config:      %s" % cfgmod.server_conf_path())
+    print("  Auto-renewal:       %s (systemd timer, daily)" % cfgmod.RENEW_TIMER)
+    print()
+    print(bold("Create the first client:  %s client add <certname>" % cfgmod.COMMAND))
+    print()
+    print("  %s — interactive menu" % cfgmod.COMMAND)
+    print("  %s client add <certname> — new client" % cfgmod.COMMAND)
+    print("  %s client show <certname> — print .ovpn to the console" % cfgmod.COMMAND)
+    print("  %s client list — list clients and expiry dates" % cfgmod.COMMAND)
+    print("  %s pki check — expiry of all certificates" % cfgmod.COMMAND)
+
+
+def _install_instance(cfg: dict) -> None:
     ok("Settings: %s:%d/%s | subnet %s | interface %s | keys %s | DNS %s"
        % (cfg["endpoint"], cfg["port"], cfg["proto"], cfgmod.network_cidr(cfg),
           cfg["nic"], cfg["key_type"].upper(), ", ".join(cfg["dns"])))
@@ -283,34 +319,24 @@ def setup(args) -> None:
           pki.not_after(pki.cert_path(pki.SERVER_NAME)).strftime("%Y-%m-%d")))
 
     info("Writing server configuration and firewall rules…")
-    srv.deploy_pki_to_server(cfg)
-    srv.write_server_conf(cfg)
-    srv.setup_networking(cfg)
-    write_units()
-
-    info("Starting services…")
-    srv.enable_services()
-    if not service_active(cfgmod.SERVICE):
-        raise OvpnError(
-            "service %s failed to start. Diagnostics: journalctl -u %s -n 50 --no-pager"
-            % (cfgmod.SERVICE, cfgmod.SERVICE))
+    try:
+        # Keep the existing default configuration available for repair after a failed start.
+        cfgmod.save(cfg)
+        srv.deploy_pki_to_server(cfg)
+        srv.write_server_conf(cfg)
+        srv.setup_networking(cfg)
+        write_units()
+        srv.enable_services()
+        if not service_active(cfgmod.SERVICE):
+            raise OvpnError("service %s failed to start. Diagnostics: journalctl -u %s -n 50 --no-pager"
+                            % (cfgmod.SERVICE, cfgmod.SERVICE))
+    except (Exception, KeyboardInterrupt):
+        if cfgmod.NAMED:
+            _remove_instance_files(cfg)
+            if cfgmod.config_exists():
+                os.unlink(cfgmod.CONFIG_PATH)
+        raise
     ok("OpenVPN running on %s:%d/%s" % (cfg["endpoint"], cfg["port"], cfg["proto"]))
-
-    print()
-    print(bold("Installation complete."))
-    print("  Client profiles:    %s" % cfgmod.PROFILE_DIR)
-    print("  Change settings:    ovpnctl set --endpoint vpn.example.com --port 443 --dns 9.9.9.9")
-    print("  Server config:      %s" % cfgmod.server_conf_path())
-    print("  Auto-renewal:       %s (systemd timer, daily)" % cfgmod.RENEW_TIMER)
-    print()
-    print()
-    print(bold("Create the first client:  ovpnctl client add <certname>"))
-    print()
-    print("  ovpnctl                          — interactive menu")
-    print("  ovpnctl client add <certname>    — new client")
-    print("  ovpnctl client show <certname>   — print .ovpn to the console")
-    print("  ovpnctl client list              — list clients and expiry dates")
-    print("  ovpnctl pki check                — expiry of all certificates")
 
 
 def backup(dest_dir: str = None) -> str:
@@ -324,7 +350,7 @@ def backup(dest_dir: str = None) -> str:
     dest_dir = dest_dir or cfgmod.BACKUP_DIR
     ensure_dir(dest_dir, 0o700)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    name = "ovpnctl-backup-%s" % stamp
+    name = "ovpnctl-backup-%s-%s" % (cfgmod.INSTANCE, stamp) if cfgmod.NAMED else "ovpnctl-backup-%s" % stamp
     tmp = tempfile.mkdtemp(prefix="ovpnctl-backup-")
     try:
         built = shutil.make_archive(os.path.join(tmp, name), "gztar",
@@ -340,60 +366,67 @@ def backup(dest_dir: str = None) -> str:
 # --------------------------------------------------------------------------- #
 # Удаление
 # --------------------------------------------------------------------------- #
-def uninstall(keep_pki: bool = False, purge_packages: bool = False) -> None:
-    require_root()
-    info("Stopping services…")
-    for unit in (cfgmod.SERVICE, cfgmod.RENEW_TIMER, "ovpnctl-renew.service",
-                 cfgmod.TRAFFIC_TIMER, "ovpnctl-traffic.service", cfgmod.FIREWALL_UNIT):
+def _remove_instance_files(cfg: dict) -> None:
+    if cfg.get("tcp_fallback"):
+        srv.remove_fallback(cfg)
+    units = (cfgmod.FIREWALL_UNIT, cfgmod.RENEW_TIMER, cfgmod.TRAFFIC_TIMER,
+             cfgmod.RENEW_UNIT, cfgmod.TRAFFIC_UNIT)
+    for unit in (cfgmod.SERVICE,) + units:
         systemctl("disable", "--now", unit, check=False)
 
     if os.path.exists(srv.FIREWALL_SCRIPT):
         run([srv.FIREWALL_SCRIPT, "down"], check=False)
+    if cfg.get("ufw_configured") and srv.ufw_available():
+        for step in srv.setup_ufw(cfg, remove=True):
+            info("  • %s" % step)
 
-    # снимаем правила ufw, если мы их ставили (до удаления config.json)
-    if cfgmod.config_exists():
-        cfg = cfgmod.load(required=False)
-        if cfg.get("ufw_configured") and srv.ufw_available():
-            info("Removing ufw rules…")
-            for step in srv.setup_ufw(cfg, remove=True):
-                info("  • %s" % step)
+    paths = [os.path.join(UNIT_DIR, unit) for unit in units]
+    paths += [cfgmod.server_conf_path(), cfgmod.SYSCTL_PATH]
+    directories = [srv.DROPIN_DIR]
+    if cfgmod.NAMED:
+        directories.append(cfgmod.SERVER_DIR)
+    else:
+        paths += [os.path.join(cfgmod.SERVER_DIR, file)
+                  for file in ("ca.crt", "server.crt", "server.key", "crl.pem", "tc.key", "ipp.txt")]
+        paths.append(srv.TRAFFIC_SCRIPT)
+        directories.extend((srv.CCD_DIR, srv.TRAFFIC_DIR))
 
-    archive = None
-    if os.path.exists(cfgmod.PKI_DIR):
-        archive = backup("/root")
-        ok("State saved to %s" % archive)
-
-    for path in (
-        os.path.join(UNIT_DIR, cfgmod.FIREWALL_UNIT),
-        os.path.join(UNIT_DIR, "ovpnctl-renew.service"),
-        os.path.join(UNIT_DIR, cfgmod.RENEW_TIMER),
-        os.path.join(UNIT_DIR, "ovpnctl-traffic.service"),
-        os.path.join(UNIT_DIR, cfgmod.TRAFFIC_TIMER),
-        "/etc/sysctl.d/99-ovpnctl.conf",
-        os.path.join(cfgmod.SERVER_DIR, "server.conf"),
-        os.path.join(cfgmod.SERVER_DIR, "ca.crt"),
-        os.path.join(cfgmod.SERVER_DIR, "server.crt"),
-        os.path.join(cfgmod.SERVER_DIR, "server.key"),
-        os.path.join(cfgmod.SERVER_DIR, "crl.pem"),
-        os.path.join(cfgmod.SERVER_DIR, "tc.key"),
-        os.path.join(cfgmod.SERVER_DIR, "ipp.txt"),
-        srv.TRAFFIC_SCRIPT,
-    ):
+    for path in paths:
         if os.path.exists(path):
             os.unlink(path)
-    for directory in (srv.DROPIN_DIR, srv.CCD_DIR, srv.TRAFFIC_DIR):
+    for directory in directories:
         if os.path.isdir(directory):
-            shutil.rmtree(directory, ignore_errors=True)
+            shutil.rmtree(directory)
     daemon_reload()
 
-    if not keep_pki:
-        # всё состояние уже сохранено в архив выше — каталог удаляем целиком
-        shutil.rmtree(cfgmod.ETC_DIR, ignore_errors=True)
 
-    if purge_packages:
-        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-        run(["apt-get", "remove", "-y", "-qq", "openvpn"], check=False, env=env)
+def uninstall(keep_pki: bool = False, purge_packages: bool = False) -> None:
+    require_root()
+    with cfgmod.configuration_lock():
+        others = set(cfgmod.instances()) - {cfgmod.INSTANCE}
+        if purge_packages and others:
+            raise OvpnError("OpenVPN is used by other instances: %s" % ", ".join(sorted(others)))
+        cfg = cfgmod.load(required=False)
+        if cfgmod.NAMED and not cfgmod.config_exists():
+            raise OvpnError("instance %s is not set up." % cfgmod.INSTANCE)
 
-    ok("ovpnctl removed." + (" PKI kept in %s." % cfgmod.PKI_DIR if keep_pki else ""))
-    if archive:
-        print("Backup: %s" % archive)
+        archive = None
+        if os.path.exists(cfgmod.PKI_DIR):
+            archive = backup("/root")
+            ok("State saved to %s" % archive)
+        _remove_instance_files(cfg)
+
+        if not keep_pki:
+            if os.path.isdir(cfgmod.ETC_DIR):
+                shutil.rmtree(cfgmod.ETC_DIR)
+        elif cfgmod.config_exists():
+            os.unlink(cfgmod.CONFIG_PATH)
+
+        if purge_packages:
+            env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+            run(["apt-get", "remove", "-y", "-qq", "openvpn"], check=False, env=env)
+
+        ok("OpenVPN instance %s removed." % cfgmod.INSTANCE +
+           (" PKI kept in %s." % cfgmod.PKI_DIR if keep_pki else ""))
+        if archive:
+            print("Backup: %s" % archive)

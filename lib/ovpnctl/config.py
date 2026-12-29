@@ -1,30 +1,75 @@
 """Конфигурация и пути ovpnctl (состояние в /etc/ovpnctl/config.json)."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+from contextlib import contextmanager
 
-from . import __version__
+from . import __version__, scope
 from .util import OvpnError, ensure_dir, write_file
 
 # Префикс путей: используется тестами (OVPNCTL_ROOT=/tmp/sandbox), в бою пустой.
 ROOT = os.environ.get("OVPNCTL_ROOT", "").rstrip("/")
 
-ETC_DIR = ROOT + "/etc/ovpnctl"
+INSTANCE = scope.name
+NAMED = INSTANCE != scope.DEFAULT
+INSTANCE_DIR = ROOT + "/etc/ovpnctl-instances"
+DEFAULT_DIR = ROOT + "/etc/ovpnctl"
+SERVER_BASE = ROOT + "/etc/openvpn/server"
+
+
+def instance_paths(name: str) -> tuple:
+    if name == scope.DEFAULT:
+        return DEFAULT_DIR, "server"
+    return os.path.join(INSTANCE_DIR, name), "ovpnctl-" + name
+
+
+ETC_DIR, UNIT_INSTANCE = instance_paths(INSTANCE)
 CONFIG_PATH = os.path.join(ETC_DIR, "config.json")
 PKI_DIR = os.path.join(ETC_DIR, "pki")
 PROFILE_DIR = os.path.join(ETC_DIR, "profiles")
 BACKUP_DIR = os.path.join(ETC_DIR, "backup")
-SERVER_DIR = ROOT + "/etc/openvpn/server"
-LOG_DIR = ROOT + "/var/log/ovpnctl"
+SERVER_DIR = os.path.join(SERVER_BASE, UNIT_INSTANCE) if NAMED else SERVER_BASE
+LOG_DIR = ROOT + "/var/log/" + (UNIT_INSTANCE if NAMED else "ovpnctl")
 RENEW_LOG = os.path.join(LOG_DIR, "renew.log")
 TRAFFIC_STORE = os.path.join(ETC_DIR, "traffic.json")
-STATUS_FILE = ROOT + "/run/openvpn-server/status-server.log"
-MGMT_SOCKET = ROOT + "/run/openvpn-server/ovpnctl.sock"
-SERVICE = "openvpn-server@server.service"
-FIREWALL_UNIT = "ovpnctl-firewall.service"
-RENEW_TIMER = "ovpnctl-renew.timer"
-TRAFFIC_TIMER = "ovpnctl-traffic.timer"
+RUNTIME_NAME = "openvpn-server-" + UNIT_INSTANCE if NAMED else "openvpn-server"
+STATUS_FILE = ROOT + "/run/" + RUNTIME_NAME + "/status-" + UNIT_INSTANCE + ".log"
+MGMT_SOCKET = ROOT + "/run/" + RUNTIME_NAME + "/ovpnctl.sock"
+SERVICE = "openvpn-server@" + UNIT_INSTANCE + ".service"
+UNIT_SUFFIX = "@" + INSTANCE if NAMED else ""
+FIREWALL_UNIT = "ovpnctl-firewall" + UNIT_SUFFIX + ".service"
+RENEW_UNIT = "ovpnctl-renew" + UNIT_SUFFIX + ".service"
+RENEW_TIMER = "ovpnctl-renew" + UNIT_SUFFIX + ".timer"
+TRAFFIC_UNIT = "ovpnctl-traffic" + UNIT_SUFFIX + ".service"
+TRAFFIC_TIMER = "ovpnctl-traffic" + UNIT_SUFFIX + ".timer"
+SYSCTL_PATH = ROOT + "/etc/sysctl.d/99-" + (UNIT_INSTANCE if NAMED else "ovpnctl") + ".conf"
+COMMAND = "ovpnctl --instance " + INSTANCE if NAMED else "ovpnctl"
+
+TCP_INSTANCE = "dual-" + UNIT_INSTANCE
+TCP_SERVICE = "openvpn-server@" + TCP_INSTANCE + ".service"
+TCP_CONF = os.path.join(SERVER_BASE, TCP_INSTANCE + ".conf")
+TCP_DIR = os.path.join(SERVER_BASE, TCP_INSTANCE)
+TCP_RUNTIME = "openvpn-server-" + TCP_INSTANCE
+TCP_STATUS = ROOT + "/run/" + TCP_RUNTIME + "/status-" + TCP_INSTANCE + ".log"
+TCP_SOCKET = ROOT + "/run/" + TCP_RUNTIME + "/ovpnctl.sock"
+
+
+def tcp_settings(cfg: dict) -> dict:
+    tcp = cfg["tcp_fallback"]
+    settings = dict(cfg, proto="tcp", port=tcp["port"], endpoint=tcp.get("endpoint") or cfg["endpoint"],
+                    subnet=tcp["subnet"], netmask=tcp["netmask"], ipv6=False)
+    del settings["tcp_fallback"]
+    return settings
+
+
+def listeners(instances: dict):
+    for name, cfg in instances.items():
+        yield name, cfg
+        if cfg.get("tcp_fallback"):
+            yield name, tcp_settings(cfg)
+
 
 CONFIG_VERSION = 1
 
@@ -33,7 +78,7 @@ DEFAULTS = {
     "endpoint": "",
     "port": 1194,
     "proto": "udp",
-    "dev": "tun",
+    "dev": "ovpn-" + INSTANCE if NAMED else "tun",
     "nic": "",
     "subnet": "10.8.0.0",
     "netmask": "255.255.255.0",
@@ -70,18 +115,43 @@ def config_exists() -> bool:
     return os.path.exists(CONFIG_PATH)
 
 
+def read_config(path: str) -> dict:
+    with open(path) as fh:
+        try:
+            return json.load(fh)
+        except ValueError as exc:
+            raise OvpnError("corrupted %s: %s" % (path, exc)) from exc
+
+
+def instances() -> dict:
+    names = [scope.DEFAULT]
+    if os.path.isdir(INSTANCE_DIR):
+        names.extend(sorted(name for name in os.listdir(INSTANCE_DIR)
+                            if name != scope.DEFAULT and scope.NAME_PATTERN.fullmatch(name)))
+    result = {}
+    for name in names:
+        directory, unit_instance = instance_paths(name)
+        path = os.path.join(directory, "config.json")
+        if os.path.isfile(path):
+            result[name] = read_config(path)
+    return result
+
+
+@contextmanager
+def configuration_lock():
+    """Serialize changes to shared port and network allocations."""
+    with open(ROOT + "/etc/.ovpnctl.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def load(required: bool = True) -> dict:
     if not config_exists():
         if required:
-            raise OvpnError("server is not set up yet — run: ovpnctl setup")
+            raise OvpnError("server is not set up yet — run: %s setup" % COMMAND)
         return dict(DEFAULTS)
-    with open(CONFIG_PATH) as fh:
-        try:
-            data = json.load(fh)
-        except ValueError as exc:
-            raise OvpnError("corrupted %s: %s" % (CONFIG_PATH, exc))
     merged = dict(DEFAULTS)
-    merged.update(data)
+    merged.update(read_config(CONFIG_PATH))
     return merged
 
 
@@ -102,7 +172,7 @@ def init_dirs() -> None:
 
 
 def server_conf_path() -> str:
-    return os.path.join(SERVER_DIR, "server.conf")
+    return os.path.join(SERVER_BASE, UNIT_INSTANCE + ".conf")
 
 
 def network_cidr(cfg: dict) -> str:

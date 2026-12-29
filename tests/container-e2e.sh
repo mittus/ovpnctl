@@ -150,7 +150,7 @@ if command -v script >/dev/null 2>&1; then
     chk "есть сводка состояния"           "grep -q 'OpenVPN state' /var/log/menu.log"
     chk "над OpenVPN state — версия и сборка ovpnctl" \
         "grep -B1 'OpenVPN state' /var/log/menu.log | grep -qE \"ovpnctl version: $(cat /src/VERSION) \\(build [0-9a-f]{8}\\)\""
-    chk "приглашение с диапазоном 0-16"   "grep -q 'enter your selection \[0-16\]' /var/log/menu.log"
+    chk "приглашение с диапазоном 0-17"   "grep -q 'enter your selection \[0-17\]' /var/log/menu.log"
     chk "пункт 2 показал список клиентов" "grep -q 'STATUS' /var/log/menu.log"
     chk "в списке есть колонки ADDRESS, FROM, LAST CONNECTED, TRAFFIC" \
         "grep 'ADDRESS' /var/log/menu.log | grep 'FROM' | grep 'LAST CONNECTED' | grep -q 'TRAFFIC'"
@@ -338,7 +338,57 @@ chk "после общего сброса всё по нулям" \
     "ovpnctl traffic --json | python3 -c 'import json,sys; sys.exit(0 if all(r[\"total\"] == 0 for r in json.load(sys.stdin)) else 1)'"
 chk "сброс неизвестного клиента — ошибка" "! ovpnctl traffic nosuch --reset -y"
 
-echo; echo "=== 9. selftest в контейнере ==="
+echo; echo "=== 9. отдельные экземпляры UDP и TCP на одном порту ==="
+ovpnctl --instance vpn-tcp setup --proto tcp --port 1194 --subnet 10.77.66.0/24 \
+    --endpoint 127.0.0.1 >/var/log/ovpn-tcp-setup.log 2>&1 \
+    && ok "добавлен экземпляр TCP 1194" || { bad "setup TCP"; tail -20 /var/log/ovpn-tcp-setup.log; }
+chk "оба экземпляра зарегистрированы" \
+    "ovpnctl instance list --names | diff -u <(printf 'server\nvpn-tcp\n') -"
+chk "подсеть существующего экземпляра зарезервирована" \
+    "! ovpnctl --instance overlap setup --port 1195 --subnet 10.77.66.0/25 --endpoint 127.0.0.1"
+chk "изменение UDP на занятый TCP отклонено до записи" \
+    "! ovpnctl set --proto tcp && grep -q '^proto udp$' /etc/openvpn/server/server.conf"
+chk "сервер TCP использует собственные systemd-службу и таймеры" \
+    "grep -q 'ovpnctl-firewall@vpn-tcp.service' /etc/systemd/system/openvpn-server@ovpnctl-vpn-tcp.service.d/ovpnctl.conf && grep -q 'ovpnctl --instance vpn-tcp pki renew' /etc/systemd/system/ovpnctl-renew@vpn-tcp.service"
+ovpnctl --instance vpn-tcp client add tester --ip 10.77.66.3 >/var/log/ovpn-tcp-add.log 2>&1 \
+    && ok "одно имя клиента можно использовать в обоих экземплярах" \
+    || { bad "client add для TCP"; tail -20 /var/log/ovpn-tcp-add.log; }
+chk "оба экспортированных профиля доступны" \
+    "test -s /root/ovpnctl/tester.ovpn -a -s /root/ovpnctl/vpn-tcp-tester.ovpn"
+
+tcp_conf=/etc/openvpn/server/ovpnctl-vpn-tcp.conf
+tcp_profile=/etc/ovpnctl-instances/vpn-tcp/profiles/tester.ovpn
+printf '\n# test: old generated config\n' >> "$tcp_conf"
+chk "общее обновление пересобирает конфиг именованного экземпляра" \
+    "ovpnctl update --from /src --force && ! grep -q 'old generated config' '$tcp_conf'"
+/etc/ovpnctl-instances/vpn-tcp/firewall.sh up
+openvpn --config "$tcp_conf" --daemon --log /var/log/ovpn-tcp-server.log \
+    --writepid /run/ovpn-tcp-server.pid
+openvpn --config "$tcp_profile" --route-nopull --daemon --log /var/log/ovpn-tcp-client.log \
+    --writepid /run/ovpn-tcp-client.pid
+openvpn --config /etc/ovpnctl/profiles/tester.ovpn --route-nopull --daemon \
+    --log /var/log/ovpn-udp-client.log --writepid /run/ovpn-udp-client.pid
+for attempt in {1..15}; do
+    if ovpnctl --instance vpn-tcp online | grep -q 10.77.66.3 &&
+       ovpnctl online | grep -q '10[.]8[.]0[.]10 '; then
+        break
+    fi
+    sleep 1
+done
+chk "UDP и TCP одновременно слушают 1194" \
+    "ss -H -lun 'sport = :1194' | grep -q :1194 && ss -H -ltn 'sport = :1194' | grep -q :1194"
+chk "TCP-клиент подключился" "grep -q 'Initialization Sequence Completed' /var/log/ovpn-tcp-client.log"
+chk "UDP-клиент подключился" "grep -q 'Initialization Sequence Completed' /var/log/ovpn-udp-client.log"
+chk "TCP и UDP читают свои таблицы подключений" \
+    "ovpnctl --instance vpn-tcp online | grep -q 10.77.66.3 && ovpnctl online | grep -q '10[.]8[.]0[.]10 '"
+for pidfile in /run/ovpn-tcp-client.pid /run/ovpn-tcp-server.pid; do
+    if [ -f "$pidfile" ]; then kill "$(cat "$pidfile")"; fi
+done
+chk "удаление TCP сохраняет UDP, его клиента и правила" \
+    "ovpnctl --instance vpn-tcp uninstall -y && test ! -f '$tcp_conf' && test -s /etc/ovpnctl/profiles/tester.ovpn && iptables -S INPUT | grep -q -- '-p udp .*--dport 1194'"
+chk "UDP-сокет остаётся открыт" "ss -H -lun 'sport = :1194' | grep -q :1194"
+
+echo; echo "=== 10. selftest в контейнере ==="
 python3 /src/tests/selftest.py 2>&1 | tail -3
 
 echo; echo "============================================================"
